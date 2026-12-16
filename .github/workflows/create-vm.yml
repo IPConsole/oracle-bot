@@ -1,33 +1,266 @@
+
 name: Oracle VM Auto-Create
 
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '*/10 * * * *'
+      timezone: 'Asia/Kolkata'
   workflow_dispatch:
+
+permissions:
+  actions: write
+
+concurrency:
+  group: oracle-vm-auto-create
+  cancel-in-progress: false
 
 jobs:
   apply-stack:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    env:
+      OCI_REGION: ap-hyderabad-1
+      OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING: "True"
+
     steps:
       - name: Install OCI CLI
-        run: pip install oci-cli
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -m pip install --disable-pip-version-check --no-input "oci-cli==3.99.0"
 
       - name: Configure OCI Credentials
+        shell: bash
+        env:
+          OCI_KEY_CONTENT: ${{ secrets.OCI_KEY_CONTENT }}
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
+          OCI_STACK_ID: ${{ secrets.OCI_STACK_ID }}
         run: |
-          mkdir -p ~/.oci
-          echo "${{ secrets.OCI_KEY_CONTENT }}" > ~/.oci/oci_api_key.pem
-          chmod 600 ~/.oci/oci_api_key.pem
-          cat <<EOF > ~/.oci/config
-          [DEFAULT]
-          user=${{ secrets.OCI_USER }}
-          fingerprint=${{ secrets.OCI_FINGERPRINT }}
-          tenancy=${{ secrets.OCI_TENANCY }}
-          region=ap-hyderabad-1
-          key_file=~/.oci/oci_api_key.pem
-          EOF
+          set -Eeuo pipefail
 
-      - name: Trigger Stack Apply
+          for secret_name in OCI_KEY_CONTENT OCI_USER OCI_FINGERPRINT OCI_TENANCY OCI_STACK_ID; do
+            if [[ -z "${!secret_name:-}" ]]; then
+              echo "::error::Missing GitHub secret: $secret_name"
+              exit 1
+            fi
+          done
+
+          umask 077
+          mkdir -p "$HOME/.oci"
+
+          printf '%s\n' "$OCI_KEY_CONTENT" > "$HOME/.oci/oci_api_key.pem"
+
+          printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' \
+            "$OCI_USER" \
+            "$OCI_FINGERPRINT" \
+            "$OCI_TENANCY" \
+            "$OCI_REGION" \
+            "$HOME/.oci/oci_api_key.pem" \
+            > "$HOME/.oci/config"
+
+          chmod 600 "$HOME/.oci/config"
+          chmod 600 "$HOME/.oci/oci_api_key.pem"
+
+          openssl pkey -in "$HOME/.oci/oci_api_key.pem" -noout
+
+          echo "OCI credentials configured successfully."
+
+      - name: Check Existing Stack Jobs
+        id: check
+        shell: bash
+        env:
+          OCI_STACK_ID: ${{ secrets.OCI_STACK_ID }}
         run: |
-          oci resource-manager job create-apply-job \
-            --stack-id "${{ secrets.OCI_STACK_ID }}" \
-            --execution-plan-strategy AUTO_APPROVED
+          set -Eeuo pipefail
+
+          JOBS_FILE="$RUNNER_TEMP/oci-jobs.json"
+
+          if ! oci --max-retries 1 resource-manager job list \
+            --stack-id "$OCI_STACK_ID" \
+            --all \
+            --output json > "$JOBS_FILE" 2>&1; then
+
+            cat "$JOBS_FILE" >&2 || true
+
+            if grep -Eqi 'TooManyRequests|Too many requests|429' "$JOBS_FILE"; then
+              echo "decision=rate_limited" >> "$GITHUB_OUTPUT"
+              echo "::warning::Oracle rate limit reached. Deferring until the next scheduled run."
+              exit 0
+            fi
+
+            echo "::error::Unable to list jobs for the existing stack."
+            exit 1
+          fi
+
+          python3 - "$JOBS_FILE" "$GITHUB_OUTPUT" <<'PY'
+          import json
+          import sys
+          from datetime import datetime, timezone
+
+          with open(sys.argv[1], encoding="utf-8") as f:
+              response = json.load(f)
+
+          jobs = response.get("data", [])
+
+          if not isinstance(jobs, list):
+              raise SystemExit("Unexpected Oracle job-list response.")
+
+          def get_operation(job):
+              operation = job.get("operation")
+              if not operation:
+                  details = job.get("jobOperationDetails") or {}
+                  operation = details.get("operation", "")
+              return str(operation).upper()
+
+          def get_state(job):
+              return str(job.get("lifecycle-state", "")).upper()
+
+          def get_created(job):
+              value = job.get("time-created") or ""
+              if not value:
+                  return datetime.min.replace(tzinfo=timezone.utc)
+              result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+              if result.tzinfo is None:
+                  result = result.replace(tzinfo=timezone.utc)
+              return result
+
+          active_states = {"ACCEPTED", "IN_PROGRESS", "CANCELING"}
+
+          active = [
+              job for job in jobs
+              if get_state(job) in active_states
+          ]
+
+          apply_jobs = [
+              job for job in jobs
+              if get_operation(job) == "APPLY"
+          ]
+
+          if active:
+              latest = max(active, key=get_created)
+              decision = "active"
+              print(
+                  "Another stack job is active:",
+                  get_operation(latest),
+                  get_state(latest)
+              )
+
+          elif apply_jobs:
+              latest = max(apply_jobs, key=get_created)
+              latest_state = get_state(latest)
+
+              if latest_state == "SUCCEEDED":
+                  decision = "complete"
+                  print("Existing stack Apply succeeded. Provisioning is complete.")
+
+              else:
+                  decision = "submit"
+                  print(
+                      "Previous Apply did not succeed:",
+                      latest_state,
+                      "- another attempt will be made."
+                  )
+
+          else:
+              decision = "submit"
+              print("No previous Apply jobs found. Starting with the existing stack.")
+
+          with open(sys.argv[2], "a", encoding="utf-8") as f:
+              f.write(f"decision={decision}\n")
+          PY
+
+      - name: Create Apply Job on Existing Stack
+        if: steps.check.outputs.decision == 'submit'
+        shell: bash
+        env:
+          OCI_STACK_ID: ${{ secrets.OCI_STACK_ID }}
+        run: |
+          set -Eeuo pipefail
+
+          RESULT_FILE="$RUNNER_TEMP/oci-create-result.json"
+
+          if ! oci --max-retries 1 resource-manager job create-apply-job \
+            --stack-id "$OCI_STACK_ID" \
+            --execution-plan-strategy AUTO_APPROVED \
+            --display-name "Automatic VM Capacity Retry" \
+            --output json > "$RESULT_FILE" 2>&1; then
+
+            cat "$RESULT_FILE" >&2 || true
+
+            if grep -Eqi 'TooManyRequests|Too many requests|429' "$RESULT_FILE"; then
+              echo "::warning::Oracle rate limited this request. It will retry on the next scheduled run."
+              exit 0
+            fi
+
+            echo "::error::Oracle could not create the Apply job."
+            exit 1
+          fi
+
+          python3 - "$RESULT_FILE" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as f:
+              result = json.load(f)
+
+          job = result.get("data", {})
+
+          if not isinstance(job, dict) or not job.get("id"):
+              raise SystemExit("Oracle did not return a valid Apply job ID.")
+
+          print("Apply job submitted successfully.")
+          print("Job ID:", job["id"])
+          print("Status:", job.get("lifecycle-state", "Unknown"))
+          PY
+
+      - name: Stop Automation After Successful Apply
+        if: steps.check.outputs.decision == 'complete'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+
+          python3 <<'PY'
+          import os
+          import urllib.request
+          from urllib.parse import quote
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          workflow_ref = os.environ["GITHUB_WORKFLOW_REF"]
+
+          prefix = repo + "/"
+
+          if not workflow_ref.startswith(prefix):
+              raise SystemExit("Unable to determine workflow file.")
+
+          workflow_path = workflow_ref[len(prefix):].split("@", 1)[0]
+          workflow_file = workflow_path.rsplit("/", 1)[-1]
+
+          url = (
+              f"https://api.github.com/repos/{repo}/actions/workflows/"
+              f"{quote(workflow_file, safe='')}/disable"
+          )
+
+          request = urllib.request.Request(
+              url,
+              data=b"",
+              method="PUT",
+              headers={
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                  "X-GitHub-Api-Version": "2022-11-28"
+              }
+          )
+
+          with urllib.request.urlopen(request, timeout=30) as response:
+              if response.status != 204:
+                  raise SystemExit(
+                      f"Unexpected GitHub response: {response.status}"
+                  )
+
+          print("Existing stack succeeded. Automatic retries disabled.")
+          PY
