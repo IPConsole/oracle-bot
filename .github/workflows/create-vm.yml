@@ -1,4 +1,3 @@
-
 name: Oracle VM Auto-Create
 
 on:
@@ -21,9 +20,7 @@ jobs:
       OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING: "True"
 
     steps:
-      # -----------------------------------------------
       # 1. Install Python and OCI CLI
-      # -----------------------------------------------
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
@@ -35,9 +32,7 @@ jobs:
           set -Eeuo pipefail
           python -m pip install --disable-pip-version-check --no-input "oci-cli==3.99.0"
 
-      # -----------------------------------------------
-      # 2. Configure Existing OCI Credentials
-      # -----------------------------------------------
+      # 2. Configure OCI Credentials
       - name: Configure OCI Credentials
         shell: bash
         env:
@@ -76,9 +71,7 @@ jobs:
 
           echo "OCI credentials configured successfully."
 
-      # -----------------------------------------------
       # 3. Check Existing Stack Jobs
-      # -----------------------------------------------
       - name: Check Existing Oracle Jobs
         id: check
         shell: bash
@@ -88,17 +81,19 @@ jobs:
           set -Eeuo pipefail
 
           JOBS_FILE="$RUNNER_TEMP/oci-jobs.json"
+          JOBS_ERR="$RUNNER_TEMP/oci-jobs-error.log"
 
           if ! oci resource-manager job list \
             --stack-id "$OCI_STACK_ID" \
             --limit 100 \
             --sort-by TIMECREATED \
             --sort-order DESC \
-            --output json > "$JOBS_FILE" 2>&1; then
+            --output json > "$JOBS_FILE" 2> "$JOBS_ERR"; then
 
             cat "$JOBS_FILE" >&2 || true
+            cat "$JOBS_ERR" >&2 || true
 
-            if grep -Eqi 'TooManyRequests|Too many requests|TransientServiceError|HTTP[[:space:]]*(429|500|502|503|504)|"status"[[:space:]]*:[[:space:]]*(429|500|502|503|504)' "$JOBS_FILE"; then
+            if grep -Eqi 'TooManyRequests|Too many requests|TransientServiceError|HTTP[[:space:]]*(429|500|502|503|504)|"status"[[:space:]]*:[[:space:]]*(429|500|502|503|504)' "$JOBS_FILE" "$JOBS_ERR"; then
               echo "decision=retry_later" >> "$GITHUB_OUTPUT"
               echo "::warning::Temporary Oracle API problem. Deferring to the next external trigger."
               exit 0
@@ -106,6 +101,10 @@ jobs:
 
             echo "::error::Unable to inspect existing Oracle stack jobs."
             exit 1
+          fi
+
+          if [[ -s "$JOBS_ERR" ]]; then
+            cat "$JOBS_ERR" >&2
           fi
 
           python - "$JOBS_FILE" "$GITHUB_OUTPUT" <<'PY'
@@ -207,9 +206,7 @@ jobs:
               f.write(f"decision={decision}\n")
           PY
 
-      # -----------------------------------------------
-      # 4. Create Apply Job on YOUR Existing Stack
-      # -----------------------------------------------
+      # 4. Create Apply Job
       - name: Create Oracle Apply Job
         if: steps.check.outputs.decision == 'submit'
         shell: bash
@@ -219,22 +216,28 @@ jobs:
           set -Eeuo pipefail
 
           RESULT_FILE="$RUNNER_TEMP/oci-create-result.json"
+          RESULT_ERR="$RUNNER_TEMP/oci-create-error.log"
 
           if ! oci resource-manager job create-apply-job \
             --stack-id "$OCI_STACK_ID" \
             --execution-plan-strategy AUTO_APPROVED \
             --display-name "Automatic VM Capacity Retry" \
-            --output json > "$RESULT_FILE" 2>&1; then
+            --output json > "$RESULT_FILE" 2> "$RESULT_ERR"; then
 
             cat "$RESULT_FILE" >&2 || true
+            cat "$RESULT_ERR" >&2 || true
 
-            if grep -Eqi 'TooManyRequests|Too many requests|TransientServiceError|HTTP[[:space:]]*(429|500|502|503|504)|"status"[[:space:]]*:[[:space:]]*(429|500|502|503|504)' "$RESULT_FILE"; then
+            if grep -Eqi 'TooManyRequests|Too many requests|TransientServiceError|HTTP[[:space:]]*(429|500|502|503|504)|"status"[[:space:]]*:[[:space:]]*(429|500|502|503|504)' "$RESULT_FILE" "$RESULT_ERR"; then
               echo "::warning::Temporary Oracle API failure. The next external trigger will retry."
               exit 0
             fi
 
             echo "::error::Oracle Apply job creation failed."
             exit 1
+          fi
+
+          if [[ -s "$RESULT_ERR" ]]; then
+            cat "$RESULT_ERR" >&2
           fi
 
           python - "$RESULT_FILE" <<'PY'
@@ -254,9 +257,7 @@ jobs:
           print("Status:", job.get("lifecycle-state", "Unknown"))
           PY
 
-      # -----------------------------------------------
-      # 5. Report Existing Active Job
-      # -----------------------------------------------
+      # 5. Report Active Job
       - name: Report Active Job
         if: steps.check.outputs.decision == 'active'
         run: |
@@ -264,19 +265,15 @@ jobs:
           echo "No duplicate Apply job was created."
           echo "The next external trigger will check again."
 
-      # -----------------------------------------------
       # 6. Report Successful Provisioning
-      # -----------------------------------------------
       - name: Report Completed Provisioning
         if: steps.check.outputs.decision == 'complete'
         run: |
           echo "The latest Apply job succeeded."
           echo "No more Apply jobs will be created."
           echo "Pause the external cron-job.org schedule."
-      
-      # -----------------------------------------------
+
       # 7. Report Temporary API Problems
-      # -----------------------------------------------
       - name: Report Deferred Attempt
         if: steps.check.outputs.decision == 'retry_later'
         run: |
